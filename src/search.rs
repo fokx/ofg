@@ -1,0 +1,413 @@
+use std::fs::File;
+use std::io::{self, Read};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use ignore::overrides::OverrideBuilder;
+use ignore::{WalkBuilder, WalkState};
+
+use crate::config::SearchConfig;
+use crate::detect::{detect_format, FileFormat};
+use crate::error::{CliError, FileWarning};
+use crate::extractor::{self, ExtractedUnit, Location};
+use crate::output::OutputWriter;
+
+const HEADER_BYTES: usize = 8192;
+
+#[derive(Debug, Clone)]
+pub struct MatchedLine {
+    pub line_number: Option<u64>,
+    pub text: String,
+    pub is_context: bool,
+    pub submatches: Vec<(usize, usize)>,
+    pub break_before: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnitMatches {
+    pub location: Location,
+    pub lines: Vec<MatchedLine>,
+}
+
+#[derive(Debug, Default)]
+pub struct SearchStats {
+    pub files_scanned: AtomicUsize,
+    pub files_matched: AtomicUsize,
+    pub total_matches: AtomicUsize,
+    pub start: Option<Instant>,
+}
+
+impl SearchStats {
+    pub fn new() -> Self {
+        Self {
+            files_scanned: AtomicUsize::new(0),
+            files_matched: AtomicUsize::new(0),
+            total_matches: AtomicUsize::new(0),
+            start: Some(Instant::now()),
+        }
+    }
+}
+
+pub fn build_matcher(config: &SearchConfig) -> Result<RegexMatcher, CliError> {
+    RegexMatcherBuilder::new()
+        .case_insensitive(config.case_insensitive)
+        .case_smart(config.smart_case)
+        .fixed_strings(config.fixed_strings)
+        .word(config.word_regexp)
+        .build(&config.pattern)
+        .map_err(|e| CliError::InvalidPattern(e.to_string()))
+}
+
+fn build_searcher(config: &SearchConfig) -> Searcher {
+    SearcherBuilder::new()
+        .line_number(true)
+        .invert_match(config.invert_match)
+        .before_context(config.before_context)
+        .after_context(config.after_context)
+        .build()
+}
+
+struct UnitSink<'a> {
+    matcher: &'a RegexMatcher,
+    invert_match: bool,
+    lines: Vec<MatchedLine>,
+    match_count: usize,
+    pending_break: bool,
+}
+
+impl<'a> Sink for UnitSink<'a> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        self.match_count += 1;
+        let bytes = mat.bytes();
+        let trimmed = strip_line_ending(bytes);
+        let mut submatches = Vec::new();
+        if !self.invert_match {
+            let _ = self.matcher.find_iter(trimmed, |m| {
+                submatches.push((m.start(), m.end()));
+                true
+            });
+        }
+        let text = String::from_utf8_lossy(trimmed).into_owned();
+        let break_before = self.pending_break;
+        self.pending_break = false;
+        self.lines.push(MatchedLine {
+            line_number: mat.line_number(),
+            text,
+            is_context: false,
+            submatches,
+            break_before,
+        });
+        Ok(true)
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        context: &SinkContext<'_>,
+    ) -> Result<bool, Self::Error> {
+        let trimmed = strip_line_ending(context.bytes());
+        let text = String::from_utf8_lossy(trimmed).into_owned();
+        let break_before = self.pending_break;
+        self.pending_break = false;
+        self.lines.push(MatchedLine {
+            line_number: context.line_number(),
+            text,
+            is_context: true,
+            submatches: Vec::new(),
+            break_before,
+        });
+        Ok(true)
+    }
+
+    fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, Self::Error> {
+        if !self.lines.is_empty() {
+            self.pending_break = true;
+        }
+        Ok(true)
+    }
+}
+
+fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
+    if let Some(rest) = bytes.strip_suffix(b"\n") {
+        bytes = rest;
+    }
+    if let Some(rest) = bytes.strip_suffix(b"\r") {
+        bytes = rest;
+    }
+    bytes
+}
+
+pub fn search_units(
+    matcher: &RegexMatcher,
+    searcher: &mut Searcher,
+    units: &[ExtractedUnit],
+    invert_match: bool,
+) -> (Vec<UnitMatches>, usize) {
+    let mut results = Vec::new();
+    let mut total = 0usize;
+
+    for unit in units {
+        let mut sink = UnitSink {
+            matcher,
+            invert_match,
+            lines: Vec::new(),
+            match_count: 0,
+            pending_break: false,
+        };
+        if searcher
+            .search_slice(matcher, unit.text.as_bytes(), &mut sink)
+            .is_ok()
+            && sink.match_count > 0
+        {
+            total += sink.match_count;
+            results.push(UnitMatches {
+                location: unit.location.clone(),
+                lines: sink.lines,
+            });
+        }
+    }
+
+    (results, total)
+}
+
+fn passes_type_filter(format: FileFormat, include: &[String], exclude: &[String]) -> bool {
+    if !include.is_empty() && !include.iter().any(|t| format.matches_type(t)) {
+        return false;
+    }
+    if exclude.iter().any(|t| format.matches_type(t)) {
+        return false;
+    }
+    true
+}
+
+pub fn search_stdin(
+    config: &SearchConfig,
+    matcher: &RegexMatcher,
+    output: &OutputWriter,
+    stats: &SearchStats,
+) -> Result<(), CliError> {
+    let mut bytes = Vec::new();
+    io::stdin().read_to_end(&mut bytes)?;
+    stats.files_scanned.fetch_add(1, Ordering::Relaxed);
+
+    let units = extractor::extract(FileFormat::PlainText, &bytes).unwrap_or_default();
+    let mut searcher = build_searcher(config);
+    let (matches, count) = search_units(matcher, &mut searcher, &units, config.invert_match);
+
+    if count > 0 {
+        stats.files_matched.fetch_add(1, Ordering::Relaxed);
+        stats.total_matches.fetch_add(count, Ordering::Relaxed);
+        let mut buf = output.new_buffer();
+        output.write_file_matches(&mut buf, None, &matches, count, config);
+        output.flush_buffer(&buf);
+    }
+
+    Ok(())
+}
+
+pub fn search_paths(
+    config: &SearchConfig,
+    matcher: &RegexMatcher,
+    output: &OutputWriter,
+    stats: &SearchStats,
+) -> Result<(), CliError> {
+    let mut builder = WalkBuilder::new(&config.paths[0]);
+    for path in &config.paths[1..] {
+        builder.add(path);
+    }
+
+    builder
+        .hidden(!config.hidden)
+        .ignore(!config.no_ignore)
+        .git_ignore(!config.no_ignore)
+        .git_global(!config.no_ignore)
+        .git_exclude(!config.no_ignore)
+        .max_depth(config.max_depth)
+        .threads(config.threads);
+
+    if !config.globs.is_empty() {
+        let mut overrides = OverrideBuilder::new(".");
+        for glob in &config.globs {
+            overrides
+                .add(glob)
+                .map_err(|e| CliError::InvalidGlob(e.to_string()))?;
+        }
+        let built = overrides
+            .build()
+            .map_err(|e| CliError::InvalidGlob(e.to_string()))?;
+        builder.overrides(built);
+    }
+
+    let found_match = &AtomicBool::new(false);
+
+    builder.build_parallel().run(|| {
+        let mut searcher = build_searcher(config);
+        let mut buf = output.new_buffer();
+
+        Box::new(move |entry| {
+            if config.quiet && found_match.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    if config.verbose {
+                        output.print_warning(&FileWarning {
+                            path: "<walk>".to_owned(),
+                            message: err.to_string(),
+                        });
+                    }
+                    return WalkState::Continue;
+                }
+            };
+
+            let file_type = match entry.file_type() {
+                Some(ft) => ft,
+                None => return WalkState::Continue,
+            };
+            if !file_type.is_file() {
+                return WalkState::Continue;
+            }
+
+            let path = entry.path();
+            let path_display = display_path(path);
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                process_file(
+                    path,
+                    &path_display,
+                    config,
+                    matcher,
+                    &mut searcher,
+                    output,
+                    &mut buf,
+                    stats,
+                    found_match,
+                )
+            }));
+
+            if res.is_err() && config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display,
+                    message: "internal parser panic (skipped)".to_owned(),
+                });
+            }
+
+            if config.quiet && found_match.load(Ordering::Relaxed) {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_file(
+    path: &Path,
+    path_display: &str,
+    config: &SearchConfig,
+    matcher: &RegexMatcher,
+    searcher: &mut Searcher,
+    output: &OutputWriter,
+    buf: &mut termcolor::Buffer,
+    stats: &SearchStats,
+    found_match: &AtomicBool,
+) {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            if config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display.to_owned(),
+                    message: err.to_string(),
+                });
+            }
+            return;
+        }
+    };
+
+    let mut header = vec![0u8; HEADER_BYTES];
+    let n = match file.read(&mut header) {
+        Ok(n) => n,
+        Err(err) => {
+            if config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display.to_owned(),
+                    message: err.to_string(),
+                });
+            }
+            return;
+        }
+    };
+    header.truncate(n);
+
+    let format = detect_format(Some(path), &header);
+    if format == FileFormat::Binary {
+        return;
+    }
+
+    if !passes_type_filter(format, &config.types, &config.types_not) {
+        return;
+    }
+
+    // Read remaining bytes of the file.
+    if n == HEADER_BYTES {
+        if let Err(err) = file.read_to_end(&mut header) {
+            if config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display.to_owned(),
+                    message: err.to_string(),
+                });
+            }
+            return;
+        }
+    }
+
+    stats.files_scanned.fetch_add(1, Ordering::Relaxed);
+
+    let units = match extractor::extract(format, &header) {
+        Ok(u) => u,
+        Err(msg) => {
+            if config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display.to_owned(),
+                    message: msg,
+                });
+            }
+            return;
+        }
+    };
+
+    let (matches, count) = search_units(matcher, searcher, &units, config.invert_match);
+    if count == 0 {
+        return;
+    }
+
+    stats.files_matched.fetch_add(1, Ordering::Relaxed);
+    stats.total_matches.fetch_add(count, Ordering::Relaxed);
+    found_match.store(true, Ordering::Relaxed);
+
+    if config.quiet {
+        return;
+    }
+
+    buf.clear();
+    output.write_file_matches(buf, Some(path_display), &matches, count, config);
+    output.flush_buffer(buf);
+}
+
+fn display_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    s.strip_prefix("./").unwrap_or(&s).to_owned()
+}

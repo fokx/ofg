@@ -1,0 +1,35 @@
+pub mod html;
+pub mod text;
+
+use crate::detect::FileFormat;
+
+/// Logical location inside an extracted document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    Line,
+    Page(u32),
+    Slide { number: u32, is_notes: bool },
+    SheetRow { sheet: String, row: u32 },
+    Paragraph(u32),
+}
+
+/// A logical unit of UTF-8 text extracted from a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedUnit {
+    pub location: Location,
+    pub text: String,
+}
+
+/// Trait implemented by format-specific extractors.
+pub trait Extractor: Send + Sync {
+    fn extract(&self, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, String>;
+}
+
+/// Dispatch extraction based on detected format.
+pub fn extract(format: FileFormat, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, String> {
+    match format {
+        FileFormat::PlainText => text::TextExtractor.extract(bytes),
+        FileFormat::Html => html::HtmlExtractor.extract(bytes),
+        FileFormat::Binary => Ok(Vec::new()),
+    }
+}
