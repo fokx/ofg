@@ -1,4 +1,5 @@
 pub mod html;
+pub mod ooxml;
 pub mod text;
 
 use crate::detect::FileFormat;
@@ -30,6 +31,9 @@ pub fn extract(format: FileFormat, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, S
     match format {
         FileFormat::PlainText => text::TextExtractor.extract(bytes),
         FileFormat::Html => html::HtmlExtractor.extract(bytes),
+        FileFormat::Docx => ooxml::extract_docx(bytes),
+        FileFormat::Xlsx => ooxml::extract_xlsx(bytes),
+        FileFormat::Pptx => ooxml::extract_pptx(bytes),
         FileFormat::Binary => Ok(Vec::new()),
     }
 }

@@ -94,7 +94,7 @@ pub struct Cli {
     #[arg(short = 'g', long = "glob")]
     pub glob: Vec<String>,
 
-    /// Only search files of TYPE (e.g., txt, html)
+    /// Only search files of TYPE (e.g., txt, html, docx, xlsx, pptx, office)
     #[arg(short = 't', long = "type")]
     pub types: Vec<String>,
 
