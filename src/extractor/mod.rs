@@ -1,4 +1,5 @@
 pub mod html;
+pub mod ole2;
 pub mod ooxml;
 pub mod text;
 
@@ -34,6 +35,9 @@ pub fn extract(format: FileFormat, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, S
         FileFormat::Docx => ooxml::extract_docx(bytes),
         FileFormat::Xlsx => ooxml::extract_xlsx(bytes),
         FileFormat::Pptx => ooxml::extract_pptx(bytes),
+        FileFormat::Doc => ole2::extract_doc(bytes),
+        FileFormat::Xls => ole2::extract_xls(bytes),
+        FileFormat::Ppt => ole2::extract_ppt(bytes),
         FileFormat::Binary => Ok(Vec::new()),
     }
 }

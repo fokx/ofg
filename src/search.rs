@@ -353,18 +353,33 @@ fn process_file(
     header.truncate(n);
 
     let mut format = detect_format(Some(path), &header);
-    if format == FileFormat::Binary && n == HEADER_BYTES && crate::detect::is_zip_magic(&header) {
-        if let Some(ooxml_fmt) = crate::detect::detect_ooxml_from_reader(&mut file) {
-            format = ooxml_fmt;
-        }
-        if let Err(err) = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(n as u64)) {
-            if config.verbose {
-                output.print_warning(&FileWarning {
-                    path: path_display.to_owned(),
-                    message: err.to_string(),
-                });
+    if format == FileFormat::Binary && n == HEADER_BYTES {
+        if crate::detect::is_zip_magic(&header) {
+            if let Some(ooxml_fmt) = crate::detect::detect_ooxml_from_reader(&mut file) {
+                format = ooxml_fmt;
             }
-            return;
+            if let Err(err) = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(n as u64)) {
+                if config.verbose {
+                    output.print_warning(&FileWarning {
+                        path: path_display.to_owned(),
+                        message: err.to_string(),
+                    });
+                }
+                return;
+            }
+        } else if crate::detect::is_ole2_magic(&header) {
+            if let Some(ole2_fmt) = crate::detect::detect_ole2_from_reader(&mut file) {
+                format = ole2_fmt;
+            }
+            if let Err(err) = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(n as u64)) {
+                if config.verbose {
+                    output.print_warning(&FileWarning {
+                        path: path_display.to_owned(),
+                        message: err.to_string(),
+                    });
+                }
+                return;
+            }
         }
     }
     if format == FileFormat::Binary {

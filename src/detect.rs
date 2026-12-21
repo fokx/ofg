@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_CONTENT_TYPES_BYTES: u64 = 512 * 1024;
@@ -10,6 +10,9 @@ pub enum FileFormat {
     Docx,
     Xlsx,
     Pptx,
+    Doc,
+    Xls,
+    Ppt,
     Binary,
 }
 
@@ -21,6 +24,9 @@ impl FileFormat {
             FileFormat::Docx => matches!(ty, "docx" | "office" | "ooxml"),
             FileFormat::Xlsx => matches!(ty, "xlsx" | "office" | "ooxml"),
             FileFormat::Pptx => matches!(ty, "pptx" | "office" | "ooxml"),
+            FileFormat::Doc => matches!(ty, "doc" | "office" | "ole2"),
+            FileFormat::Xls => matches!(ty, "xls" | "office" | "ole2"),
+            FileFormat::Ppt => matches!(ty, "ppt" | "office" | "ole2"),
             FileFormat::Binary => false,
         }
     }
@@ -32,6 +38,9 @@ impl FileFormat {
             FileFormat::Docx => "docx",
             FileFormat::Xlsx => "xlsx",
             FileFormat::Pptx => "pptx",
+            FileFormat::Doc => "doc",
+            FileFormat::Xls => "xls",
+            FileFormat::Ppt => "ppt",
             FileFormat::Binary => "binary",
         }
     }
@@ -40,8 +49,47 @@ impl FileFormat {
 pub fn is_known_type(ty: &str) -> bool {
     matches!(
         ty,
-        "txt" | "text" | "html" | "htm" | "xhtml" | "docx" | "xlsx" | "pptx" | "office" | "ooxml"
+        "txt"
+            | "text"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "doc"
+            | "xls"
+            | "ppt"
+            | "office"
+            | "ooxml"
+            | "ole2"
     )
+}
+
+/// Returns true if `bytes` begins with the OLE2/CFBF magic signature.
+pub fn is_ole2_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&office_oxide::cfb::CFB_SIGNATURE)
+}
+
+/// Inspect an OLE2/CFBF container's root streams/storages to identify legacy Office formats.
+/// Returns `None` for encrypted OOXML containers or non-Office CFB files.
+pub fn detect_ole2_from_reader<R: Read + Seek>(mut reader: R) -> Option<FileFormat> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let cfb = office_oxide::cfb::CfbReader::new(reader).ok()?;
+    if cfb.has_stream("WordDocument") {
+        Some(FileFormat::Doc)
+    } else if cfb.has_stream("Workbook") || cfb.has_stream("Book") {
+        Some(FileFormat::Xls)
+    } else if cfb.has_stream("PowerPoint Document")
+        || cfb.has_root_entry("PP97_DUALSTORAGE")
+        || cfb
+            .find_entry_by_path("PP97_DUALSTORAGE/PowerPoint Document")
+            .is_some()
+    {
+        Some(FileFormat::Ppt)
+    } else {
+        None
+    }
 }
 
 /// Returns true if `bytes` begins with a ZIP local file header, EOCD, or data descriptor signature.
@@ -139,6 +187,9 @@ pub fn detect_format(path: Option<&Path>, header: &[u8]) -> FileFormat {
             "docx" | "docm" | "dotx" | "dotm" => return FileFormat::Docx,
             "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" => return FileFormat::Xlsx,
             "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => return FileFormat::Pptx,
+            "doc" | "dot" => return FileFormat::Doc,
+            "xls" | "xlt" | "xla" => return FileFormat::Xls,
+            "ppt" | "pot" | "pps" => return FileFormat::Ppt,
             "html" | "htm" | "xhtml" => return FileFormat::Html,
             _ => {}
         }
@@ -148,6 +199,14 @@ pub fn detect_format(path: Option<&Path>, header: &[u8]) -> FileFormat {
     if is_zip_magic(header) {
         if let Some(ooxml_fmt) = detect_ooxml_from_reader(Cursor::new(header)) {
             return ooxml_fmt;
+        }
+        return FileFormat::Binary;
+    }
+
+    // Disambiguate OLE2/CFBF containers (extensionless or renamed legacy Office vs other CFB).
+    if is_ole2_magic(header) {
+        if let Some(ole2_fmt) = detect_ole2_from_reader(Cursor::new(header)) {
+            return ole2_fmt;
         }
         return FileFormat::Binary;
     }
@@ -335,5 +394,153 @@ mod tests {
             detect_format(None, b"\xEF\xBB\xBF<html><body>hi</body></html>"),
             FileFormat::Html
         );
+    }
+
+    fn build_test_cfb(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        const NO_ENTRY: u32 = 0xFFFF_FFFF;
+        const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+        const FAT_SECT: u32 = 0xFFFF_FFFD;
+        const FREE_SECT: u32 = 0xFFFF_FFFF;
+        let sector_size = 512usize;
+
+        let mut stream_sectors: Vec<Option<(u32, u32)>> = Vec::new();
+        let mut next_sector: u32 = 2; // 0 = dir, 1 = FAT
+        let mut fat_entries: Vec<u32> = vec![END_OF_CHAIN, FAT_SECT];
+        let mut data_buf: Vec<u8> = Vec::new();
+
+        for &(_, kind, data) in entries {
+            if kind == 2 {
+                let start = next_sector;
+                let sectors = data.len().div_ceil(sector_size).max(1);
+                for s in 0..sectors {
+                    fat_entries.push(if s + 1 == sectors {
+                        END_OF_CHAIN
+                    } else {
+                        start + (s as u32) + 1
+                    });
+                }
+                let start_off = data_buf.len();
+                data_buf.resize(start_off + sectors * sector_size, 0);
+                data_buf[start_off..start_off + data.len()].copy_from_slice(data);
+                next_sector += sectors as u32;
+                stream_sectors.push(Some((start, data.len() as u32)));
+            } else {
+                stream_sectors.push(None);
+            }
+        }
+
+        let mut file = vec![0u8; (1 + 2) * sector_size + data_buf.len()];
+        file[0..8].copy_from_slice(&office_oxide::cfb::CFB_SIGNATURE);
+        file[0x18..0x1A].copy_from_slice(&0x003Eu16.to_le_bytes());
+        file[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+        file[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        file[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        file[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        file[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+        file[0x30..0x34].copy_from_slice(&0u32.to_le_bytes());
+        file[0x38..0x3C].copy_from_slice(&0u32.to_le_bytes());
+        file[0x3C..0x40].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        file[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+        file[0x44..0x48].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        file[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
+        file[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+        for i in 1..109 {
+            let off = 0x4C + i * 4;
+            file[off..off + 4].copy_from_slice(&FREE_SECT.to_le_bytes());
+        }
+
+        // Write directory entries as a linear right-sibling chain under Root Entry.
+        let dir_off = sector_size;
+        for (i, &(name, kind, _)) in entries.iter().enumerate() {
+            let buf = &mut file[dir_off + i * 128..dir_off + (i + 1) * 128];
+            let utf16: Vec<u16> = name.encode_utf16().collect();
+            for (j, &ch) in utf16.iter().enumerate() {
+                buf[j * 2..j * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            let name_size = ((utf16.len() + 1) * 2) as u16;
+            buf[0x40..0x42].copy_from_slice(&name_size.to_le_bytes());
+            buf[0x42] = kind;
+            buf[0x43] = 1;
+            buf[0x44..0x48].copy_from_slice(&NO_ENTRY.to_le_bytes());
+            let right = if i > 0 && i + 1 < entries.len() {
+                (i + 1) as u32
+            } else {
+                NO_ENTRY
+            };
+            let child = if i == 0 && entries.len() > 1 {
+                1u32
+            } else {
+                NO_ENTRY
+            };
+            buf[0x48..0x4C].copy_from_slice(&right.to_le_bytes());
+            buf[0x4C..0x50].copy_from_slice(&child.to_le_bytes());
+            let (start, size) = stream_sectors[i].unwrap_or((END_OF_CHAIN, 0));
+            buf[0x74..0x78].copy_from_slice(&start.to_le_bytes());
+            buf[0x78..0x7C].copy_from_slice(&size.to_le_bytes());
+        }
+
+        let fat_off = 2 * sector_size;
+        for i in 0..128 {
+            let v = fat_entries.get(i).copied().unwrap_or(FREE_SECT);
+            file[fat_off + i * 4..fat_off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        file[3 * sector_size..].copy_from_slice(&data_buf);
+        file
+    }
+
+    #[test]
+    fn detects_ole2_by_extension_even_when_corrupt() {
+        assert_eq!(
+            detect_format(Some(Path::new("memo.doc")), b"garbage"),
+            FileFormat::Doc
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("template.DOT")), b"garbage"),
+            FileFormat::Doc
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("ledger.xls")), b"garbage"),
+            FileFormat::Xls
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("sheet.xlt")), b"garbage"),
+            FileFormat::Xls
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("deck.ppt")), b"garbage"),
+            FileFormat::Ppt
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("show.pps")), b"garbage"),
+            FileFormat::Ppt
+        );
+    }
+
+    #[test]
+    fn detects_extensionless_ole2_by_streams_and_skips_unknown_cfb() {
+        let doc_cfb = build_test_cfb(&[("Root Entry", 5, &[]), ("WordDocument", 2, b"data")]);
+        assert_eq!(detect_format(None, &doc_cfb), FileFormat::Doc);
+
+        let xls_cfb = build_test_cfb(&[("Root Entry", 5, &[]), ("Workbook", 2, b"data")]);
+        assert_eq!(detect_format(None, &xls_cfb), FileFormat::Xls);
+
+        let book_cfb = build_test_cfb(&[("Root Entry", 5, &[]), ("Book", 2, b"data")]);
+        assert_eq!(detect_format(None, &book_cfb), FileFormat::Xls);
+
+        let ppt_cfb =
+            build_test_cfb(&[("Root Entry", 5, &[]), ("PowerPoint Document", 2, b"data")]);
+        assert_eq!(detect_format(None, &ppt_cfb), FileFormat::Ppt);
+
+        let dual_ppt_cfb =
+            build_test_cfb(&[("Root Entry", 5, &[]), ("PP97_DUALSTORAGE", 1, &[])]);
+        assert_eq!(detect_format(None, &dual_ppt_cfb), FileFormat::Ppt);
+
+        // Encrypted OOXML or unknown CFB without an extension must be Binary.
+        let unknown_cfb = build_test_cfb(&[
+            ("Root Entry", 5, &[]),
+            ("EncryptionInfo", 2, b"data"),
+            ("EncryptedPackage", 2, b"data"),
+        ]);
+        assert_eq!(detect_format(None, &unknown_cfb), FileFormat::Binary);
     }
 }
