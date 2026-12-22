@@ -199,7 +199,7 @@ fn write_highlighted_line(buf: &mut Buffer, text: &str, submatches: &[(usize, us
 }
 
 pub fn print_supported_formats() {
-    println!("Supported formats (Phase 3):");
+    println!("Supported formats (Phase 4):");
     println!("  txt    Plain text (.txt, .md, .csv, .log, etc.)      [aliases: txt, text]");
     println!("  html   HTML documents (.html, .htm, .xhtml)           [aliases: html, htm, xhtml]");
     println!("  docx   Word OOXML (.docx, .docm, .dotx, .dotm)        [aliases: docx, office, ooxml]");
@@ -208,4 +208,5 @@ pub fn print_supported_formats() {
     println!("  doc    Legacy Word binary (.doc, .dot)                [aliases: doc, office, ole2]");
     println!("  xls    Legacy Excel binary (.xls, .xlt, .xla)         [aliases: xls, office, ole2]");
     println!("  ppt    Legacy PowerPoint binary (.ppt, .pot, .pps)    [aliases: ppt, office, ole2]");
+    println!("  pdf    PDF documents (.pdf)                           [aliases: pdf]");
 }

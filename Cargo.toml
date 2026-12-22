@@ -22,6 +22,7 @@ termcolor = "1"
 html2text = "0.17.4"
 encoding_rs = "0.8"
 office_oxide = "0.1.17"
+pdf_oxide = { version = "0.3.78", default-features = false, features = ["legacy-crypto"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

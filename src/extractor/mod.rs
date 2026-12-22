@@ -1,6 +1,7 @@
 pub mod html;
 pub mod ole2;
 pub mod ooxml;
+pub mod pdf;
 pub mod text;
 
 use crate::detect::FileFormat;
@@ -38,6 +39,7 @@ pub fn extract(format: FileFormat, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, S
         FileFormat::Doc => ole2::extract_doc(bytes),
         FileFormat::Xls => ole2::extract_xls(bytes),
         FileFormat::Ppt => ole2::extract_ppt(bytes),
+        FileFormat::Pdf => pdf::extract_pdf(bytes),
         FileFormat::Binary => Ok(Vec::new()),
     }
 }

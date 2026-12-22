@@ -13,6 +13,7 @@ pub enum FileFormat {
     Doc,
     Xls,
     Ppt,
+    Pdf,
     Binary,
 }
 
@@ -27,6 +28,7 @@ impl FileFormat {
             FileFormat::Doc => matches!(ty, "doc" | "office" | "ole2"),
             FileFormat::Xls => matches!(ty, "xls" | "office" | "ole2"),
             FileFormat::Ppt => matches!(ty, "ppt" | "office" | "ole2"),
+            FileFormat::Pdf => matches!(ty, "pdf"),
             FileFormat::Binary => false,
         }
     }
@@ -41,6 +43,7 @@ impl FileFormat {
             FileFormat::Doc => "doc",
             FileFormat::Xls => "xls",
             FileFormat::Ppt => "ppt",
+            FileFormat::Pdf => "pdf",
             FileFormat::Binary => "binary",
         }
     }
@@ -60,6 +63,7 @@ pub fn is_known_type(ty: &str) -> bool {
             | "doc"
             | "xls"
             | "ppt"
+            | "pdf"
             | "office"
             | "ooxml"
             | "ole2"
@@ -69,6 +73,13 @@ pub fn is_known_type(ty: &str) -> bool {
 /// Returns true if `bytes` begins with the OLE2/CFBF magic signature.
 pub fn is_ole2_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(&office_oxide::cfb::CFB_SIGNATURE)
+}
+
+/// Returns true if `bytes` begins with a PDF magic header (`%PDF-`),
+/// allowing an optional UTF-8 BOM and leading ASCII whitespace.
+pub fn is_pdf_magic(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    trim_ascii_start(bytes).starts_with(b"%PDF-")
 }
 
 /// Inspect an OLE2/CFBF container's root streams/storages to identify legacy Office formats.
@@ -190,6 +201,7 @@ pub fn detect_format(path: Option<&Path>, header: &[u8]) -> FileFormat {
             "doc" | "dot" => return FileFormat::Doc,
             "xls" | "xlt" | "xla" => return FileFormat::Xls,
             "ppt" | "pot" | "pps" => return FileFormat::Ppt,
+            "pdf" => return FileFormat::Pdf,
             "html" | "htm" | "xhtml" => return FileFormat::Html,
             _ => {}
         }
@@ -209,6 +221,11 @@ pub fn detect_format(path: Option<&Path>, header: &[u8]) -> FileFormat {
             return ole2_fmt;
         }
         return FileFormat::Binary;
+    }
+
+    // Detect PDF by magic header (`%PDF-`) before the NUL-byte binary heuristic.
+    if is_pdf_magic(header) {
+        return FileFormat::Pdf;
     }
 
     // Check UTF-16 BOM before the NUL-byte heuristic, since UTF-16 ASCII text contains NUL bytes.
@@ -542,5 +559,41 @@ mod tests {
             ("EncryptedPackage", 2, b"data"),
         ]);
         assert_eq!(detect_format(None, &unknown_cfb), FileFormat::Binary);
+    }
+
+    #[test]
+    fn detects_pdf_by_extension_and_magic_without_false_positives() {
+        assert_eq!(
+            detect_format(Some(Path::new("report.pdf")), b"garbage"),
+            FileFormat::Pdf
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("REPORT.PDF")), b"garbage"),
+            FileFormat::Pdf
+        );
+        assert_eq!(
+            detect_format(None, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"),
+            FileFormat::Pdf
+        );
+        assert_eq!(
+            detect_format(None, b"  \x00not a pdf"),
+            FileFormat::Binary
+        );
+        assert_eq!(
+            detect_format(None, b"\xEF\xBB\xBF  %PDF-1.7\n"),
+            FileFormat::Pdf
+        );
+        // Plain text mentioning `%PDF-` later in the body must stay PlainText.
+        assert_eq!(
+            detect_format(
+                Some(Path::new("notes.txt")),
+                b"PDF files start with %PDF- magic bytes."
+            ),
+            FileFormat::PlainText
+        );
+        assert_eq!(
+            detect_format(None, b"See the header %PDF-1.4 in the spec."),
+            FileFormat::PlainText
+        );
     }
 }
