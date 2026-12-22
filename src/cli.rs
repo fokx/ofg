@@ -94,7 +94,7 @@ pub struct Cli {
     #[arg(short = 'g', long = "glob")]
     pub glob: Vec<String>,
 
-    /// Only search files of TYPE (e.g., txt, html, docx, xlsx, pptx, doc, xls, ppt, office, pdf)
+    /// Only search files of TYPE (e.g., txt, html, docx, xlsx, pptx, doc, xls, ppt, office, pdf, zip, 7z, rar, archive)
     #[arg(short = 't', long = "type")]
     pub types: Vec<String>,
 
@@ -118,6 +118,23 @@ pub struct Cli {
     #[arg(short = 'j', long = "threads")]
     pub threads: Option<usize>,
 
+    // --- Archive controls ---
+    /// Do not descend into .zip, .7z, or .rar archives
+    #[arg(long = "no-archives")]
+    pub no_archives: bool,
+
+    /// Maximum nested archive recursion depth
+    #[arg(long = "max-archive-depth", default_value_t = 5)]
+    pub max_archive_depth: usize,
+
+    /// Maximum uncompressed size per archive entry (e.g., 100M, 512K, 1G)
+    #[arg(long = "max-entry-size", value_name = "BYTES", default_value = "100M", value_parser = parse_byte_size)]
+    pub max_entry_size: u64,
+
+    /// Maximum total decompressed bytes per top-level archive (e.g., 500M, 1G)
+    #[arg(long = "max-archive-size", value_name = "BYTES", default_value = "500M", value_parser = parse_byte_size)]
+    pub max_archive_size: u64,
+
     // --- Utility ---
     /// Print supported formats and type aliases, then exit 0
     #[arg(long = "list-formats")]
@@ -126,6 +143,38 @@ pub struct Cli {
     /// Print non-fatal per-file warnings to stderr
     #[arg(long = "verbose")]
     pub verbose: bool,
+}
+
+/// Parse a byte size string with optional binary unit suffix (B, K/KB/KiB, M/MB/MiB, G/GB/GiB).
+pub fn parse_byte_size(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("byte size cannot be empty".to_owned());
+    }
+
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_str, suffix_str) = trimmed.split_at(split_idx);
+    if num_str.is_empty() {
+        return Err(format!("invalid byte size: '{input}'"));
+    }
+
+    let value: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid byte size number: '{input}'"))?;
+
+    let multiplier: u64 = match suffix_str.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(format!("unknown byte size suffix in '{input}'")),
+    };
+
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte size overflow: '{input}'"))
 }
 
 #[cfg(test)]
@@ -165,5 +214,54 @@ mod tests {
         let cli = Cli::try_parse_from(["ofg", "--list-formats"]).unwrap();
         assert!(cli.list_formats);
         assert!(cli.pattern.is_none());
+    }
+
+    #[test]
+    fn parse_byte_size_variants() {
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("42").unwrap(), 42);
+        assert_eq!(parse_byte_size("512B").unwrap(), 512);
+        assert_eq!(parse_byte_size("10k").unwrap(), 10 * 1024);
+        assert_eq!(parse_byte_size("10KB").unwrap(), 10 * 1024);
+        assert_eq!(parse_byte_size("10KiB").unwrap(), 10 * 1024);
+        assert_eq!(parse_byte_size("100M").unwrap(), 100 * 1024 * 1024);
+        assert_eq!(parse_byte_size("2mb").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1G").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1GiB").unwrap(), 1024 * 1024 * 1024);
+
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("M").is_err());
+        assert!(parse_byte_size("-5M").is_err());
+        assert!(parse_byte_size("10T").is_err());
+        assert!(parse_byte_size("10abc").is_err());
+        assert!(parse_byte_size("999999999999G").is_err());
+    }
+
+    #[test]
+    fn parse_archive_flags_defaults_and_overrides() {
+        let cli = Cli::try_parse_from(["ofg", "needle"]).unwrap();
+        assert!(!cli.no_archives);
+        assert_eq!(cli.max_archive_depth, 5);
+        assert_eq!(cli.max_entry_size, 100 * 1024 * 1024);
+        assert_eq!(cli.max_archive_size, 500 * 1024 * 1024);
+
+        let cli = Cli::try_parse_from([
+            "ofg",
+            "--no-archives",
+            "--max-archive-depth",
+            "2",
+            "--max-entry-size",
+            "4K",
+            "--max-archive-size",
+            "1M",
+            "needle",
+        ])
+        .unwrap();
+        assert!(cli.no_archives);
+        assert_eq!(cli.max_archive_depth, 2);
+        assert_eq!(cli.max_entry_size, 4 * 1024);
+        assert_eq!(cli.max_archive_size, 1024 * 1024);
+
+        assert!(Cli::try_parse_from(["ofg", "--max-entry-size", "bogus", "needle"]).is_err());
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,8 +11,9 @@ use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::overrides::OverrideBuilder;
 use ignore::{WalkBuilder, WalkState};
 
+use crate::archive::{self, ArchiveBudget, ArchiveLimits};
 use crate::config::SearchConfig;
-use crate::detect::{detect_format, FileFormat};
+use crate::detect::{detect_format, is_archive_type, FileFormat};
 use crate::error::{CliError, FileWarning};
 use crate::extractor::{self, ExtractedUnit, Location};
 use crate::output::OutputWriter;
@@ -187,6 +188,33 @@ fn passes_type_filter(format: FileFormat, include: &[String], exclude: &[String]
     true
 }
 
+fn is_excluded_by_type(format: FileFormat, exclude: &[String]) -> bool {
+    exclude.iter().any(|t| format.matches_type(t))
+}
+
+fn passes_archive_leaf_type_filter(
+    format: FileFormat,
+    ancestor_matched_archive_type: bool,
+    include: &[String],
+    exclude: &[String],
+) -> bool {
+    if is_excluded_by_type(format, exclude) {
+        return false;
+    }
+    if include.is_empty() {
+        return true;
+    }
+    let has_doc_include = include.iter().any(|t| !is_archive_type(t));
+    if has_doc_include {
+        include
+            .iter()
+            .filter(|t| !is_archive_type(t))
+            .any(|t| format.matches_type(t))
+    } else {
+        ancestor_matched_archive_type
+    }
+}
+
 pub fn search_stdin(
     config: &SearchConfig,
     matcher: &RegexMatcher,
@@ -353,12 +381,12 @@ fn process_file(
     header.truncate(n);
 
     let mut format = detect_format(Some(path), &header);
-    if format == FileFormat::Binary && n == HEADER_BYTES {
+    if (format == FileFormat::Binary || format == FileFormat::Zip) && n == HEADER_BYTES {
         if crate::detect::is_zip_magic(&header) {
             if let Some(ooxml_fmt) = crate::detect::detect_ooxml_from_reader(&mut file) {
                 format = ooxml_fmt;
             }
-            if let Err(err) = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(n as u64)) {
+            if let Err(err) = file.seek(SeekFrom::Start(n as u64)) {
                 if config.verbose {
                     output.print_warning(&FileWarning {
                         path: path_display.to_owned(),
@@ -367,11 +395,11 @@ fn process_file(
                 }
                 return;
             }
-        } else if crate::detect::is_ole2_magic(&header) {
+        } else if format == FileFormat::Binary && crate::detect::is_ole2_magic(&header) {
             if let Some(ole2_fmt) = crate::detect::detect_ole2_from_reader(&mut file) {
                 format = ole2_fmt;
             }
-            if let Err(err) = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(n as u64)) {
+            if let Err(err) = file.seek(SeekFrom::Start(n as u64)) {
                 if config.verbose {
                     output.print_warning(&FileWarning {
                         path: path_display.to_owned(),
@@ -383,6 +411,45 @@ fn process_file(
         }
     }
     if format == FileFormat::Binary {
+        return;
+    }
+
+    if format.is_archive() {
+        if config.no_archives || is_excluded_by_type(format, &config.types_not) {
+            return;
+        }
+        if let Err(err) = file.seek(SeekFrom::Start(0)) {
+            if config.verbose {
+                output.print_warning(&FileWarning {
+                    path: path_display.to_owned(),
+                    message: err.to_string(),
+                });
+            }
+            return;
+        }
+        let limits = ArchiveLimits {
+            max_depth: config.max_archive_depth,
+            max_entry_size: config.max_entry_size,
+            max_archive_size: config.max_archive_size,
+        };
+        let mut budget = ArchiveBudget::new(config.max_archive_size);
+        let matched_archive_type = config.types.iter().any(|t| format.matches_type(t));
+        process_archive_reader(
+            format,
+            file,
+            path_display,
+            1,
+            limits,
+            &mut budget,
+            matched_archive_type,
+            config,
+            matcher,
+            searcher,
+            output,
+            buf,
+            stats,
+            found_match,
+        );
         return;
     }
 
@@ -403,9 +470,164 @@ fn process_file(
         }
     }
 
+    search_document_bytes(
+        format,
+        &header,
+        path_display,
+        config,
+        matcher,
+        searcher,
+        output,
+        buf,
+        stats,
+        found_match,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_archive_reader<R: Read + Seek>(
+    format: FileFormat,
+    reader: R,
+    archive_vpath: &str,
+    depth: usize,
+    limits: ArchiveLimits,
+    budget: &mut ArchiveBudget,
+    ancestor_matched_archive_type: bool,
+    config: &SearchConfig,
+    matcher: &RegexMatcher,
+    searcher: &mut Searcher,
+    output: &OutputWriter,
+    buf: &mut termcolor::Buffer,
+    stats: &SearchStats,
+    found_match: &AtomicBool,
+) {
+    if depth > limits.max_depth {
+        if config.verbose {
+            output.print_warning(&FileWarning {
+                path: archive_vpath.to_owned(),
+                message: format!(
+                    "archive nesting depth exceeded limit ({})",
+                    limits.max_depth
+                ),
+            });
+        }
+        return;
+    }
+
+    let mut on_warning = |warning: FileWarning| {
+        if config.verbose {
+            output.print_warning(&warning);
+        }
+    };
+
+    let should_stop = || config.quiet && found_match.load(Ordering::Relaxed);
+
+    let mut on_entry = |entry_name: &str,
+                        entry_vpath: &str,
+                        entry_bytes: Vec<u8>,
+                        budget: &mut ArchiveBudget| {
+        if should_stop() {
+            return;
+        }
+
+        let entry_format = detect_format(Some(Path::new(entry_name)), &entry_bytes);
+        if entry_format.is_archive() {
+            if config.no_archives || is_excluded_by_type(entry_format, &config.types_not) {
+                return;
+            }
+            let next_matched_archive_type = ancestor_matched_archive_type
+                || config.types.iter().any(|t| entry_format.matches_type(t));
+            process_archive_reader(
+                entry_format,
+                Cursor::new(entry_bytes),
+                entry_vpath,
+                depth + 1,
+                limits,
+                budget,
+                next_matched_archive_type,
+                config,
+                matcher,
+                searcher,
+                output,
+                buf,
+                stats,
+                found_match,
+            );
+            return;
+        }
+
+        if entry_format == FileFormat::Binary {
+            return;
+        }
+
+        if !passes_archive_leaf_type_filter(
+            entry_format,
+            ancestor_matched_archive_type,
+            &config.types,
+            &config.types_not,
+        ) {
+            return;
+        }
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            search_document_bytes(
+                entry_format,
+                &entry_bytes,
+                entry_vpath,
+                config,
+                matcher,
+                searcher,
+                output,
+                buf,
+                stats,
+                found_match,
+            )
+        }));
+        if res.is_err() && config.verbose {
+            output.print_warning(&FileWarning {
+                path: entry_vpath.to_owned(),
+                message: "internal parser panic (skipped)".to_owned(),
+            });
+        }
+    };
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        archive::visit_archive(
+            format,
+            reader,
+            archive_vpath,
+            limits,
+            budget,
+            &mut on_entry,
+            &mut on_warning,
+            &should_stop,
+        );
+    }));
+
+    if res.is_err() && config.verbose {
+        output.print_warning(&FileWarning {
+            path: archive_vpath.to_owned(),
+            message: "internal archive parser panic (skipped)".to_owned(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_document_bytes(
+    format: FileFormat,
+    bytes: &[u8],
+    path_display: &str,
+    config: &SearchConfig,
+    matcher: &RegexMatcher,
+    searcher: &mut Searcher,
+    output: &OutputWriter,
+    buf: &mut termcolor::Buffer,
+    stats: &SearchStats,
+    found_match: &AtomicBool,
+) {
     stats.files_scanned.fetch_add(1, Ordering::Relaxed);
 
-    let units = match extractor::extract(format, &header) {
+    let units = match extractor::extract(format, bytes) {
         Ok(u) => u,
         Err(msg) => {
             if config.verbose {

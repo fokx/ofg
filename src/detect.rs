@@ -14,10 +14,17 @@ pub enum FileFormat {
     Xls,
     Ppt,
     Pdf,
+    Zip,
+    SevenZ,
+    Rar,
     Binary,
 }
 
 impl FileFormat {
+    pub fn is_archive(&self) -> bool {
+        matches!(self, FileFormat::Zip | FileFormat::SevenZ | FileFormat::Rar)
+    }
+
     pub fn matches_type(&self, ty: &str) -> bool {
         match self {
             FileFormat::PlainText => matches!(ty, "txt" | "text"),
@@ -29,6 +36,9 @@ impl FileFormat {
             FileFormat::Xls => matches!(ty, "xls" | "office" | "ole2"),
             FileFormat::Ppt => matches!(ty, "ppt" | "office" | "ole2"),
             FileFormat::Pdf => matches!(ty, "pdf"),
+            FileFormat::Zip => matches!(ty, "zip" | "archive"),
+            FileFormat::SevenZ => matches!(ty, "7z" | "sevenz" | "archive"),
+            FileFormat::Rar => matches!(ty, "rar" | "archive"),
             FileFormat::Binary => false,
         }
     }
@@ -44,6 +54,9 @@ impl FileFormat {
             FileFormat::Xls => "xls",
             FileFormat::Ppt => "ppt",
             FileFormat::Pdf => "pdf",
+            FileFormat::Zip => "zip",
+            FileFormat::SevenZ => "7z",
+            FileFormat::Rar => "rar",
             FileFormat::Binary => "binary",
         }
     }
@@ -67,7 +80,26 @@ pub fn is_known_type(ty: &str) -> bool {
             | "office"
             | "ooxml"
             | "ole2"
+            | "zip"
+            | "7z"
+            | "sevenz"
+            | "rar"
+            | "archive"
     )
+}
+
+pub fn is_archive_type(ty: &str) -> bool {
+    matches!(ty, "zip" | "7z" | "sevenz" | "rar" | "archive")
+}
+
+/// Returns true if `bytes` begins with the 7z magic signature.
+pub fn is_7z_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+}
+
+/// Returns true if `bytes` begins with a RAR4 or RAR5 magic signature.
+pub fn is_rar_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"Rar!\x1A\x07\x00") || bytes.starts_with(b"Rar!\x1A\x07\x01\x00")
 }
 
 /// Returns true if `bytes` begins with the OLE2/CFBF magic signature.
@@ -212,7 +244,25 @@ pub fn detect_format(path: Option<&Path>, header: &[u8]) -> FileFormat {
         if let Some(ooxml_fmt) = detect_ooxml_from_reader(Cursor::new(header)) {
             return ooxml_fmt;
         }
-        return FileFormat::Binary;
+        return FileFormat::Zip;
+    }
+
+    // Detect 7z and RAR archives by magic header.
+    if is_7z_magic(header) {
+        return FileFormat::SevenZ;
+    }
+    if is_rar_magic(header) {
+        return FileFormat::Rar;
+    }
+
+    // Archive extension fallback (so corrupt/truncated archives emit warnings rather than being skipped).
+    if let Some(ref ext) = ext {
+        match ext.as_str() {
+            "zip" => return FileFormat::Zip,
+            "7z" => return FileFormat::SevenZ,
+            "rar" => return FileFormat::Rar,
+            _ => {}
+        }
     }
 
     // Disambiguate OLE2/CFBF containers (extensionless or renamed legacy Office vs other CFB).
@@ -367,13 +417,13 @@ mod tests {
         )]);
         assert_eq!(detect_format(None, &mime_only), FileFormat::Xlsx);
 
-        // Generic ZIP without [Content_Types].xml — even with a `word/` folder — must be Binary.
+        // Generic ZIP without [Content_Types].xml — even with a `word/` folder — must be Zip (not OOXML).
         let generic_zip = build_zip(&[("word/readme.txt", b"not a docx")]);
         assert_eq!(
             detect_format(Some(Path::new("archive.zip")), &generic_zip),
-            FileFormat::Binary
+            FileFormat::Zip
         );
-        assert_eq!(detect_format(None, &generic_zip), FileFormat::Binary);
+        assert_eq!(detect_format(None, &generic_zip), FileFormat::Zip);
     }
 
     #[test]
@@ -595,5 +645,41 @@ mod tests {
             detect_format(None, b"See the header %PDF-1.4 in the spec."),
             FileFormat::PlainText
         );
+    }
+
+    #[test]
+    fn detects_archive_formats_by_magic_and_extension() {
+        assert_eq!(
+            detect_format(None, &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]),
+            FileFormat::SevenZ
+        );
+        assert_eq!(
+            detect_format(None, b"Rar!\x1A\x07\x00\x01"),
+            FileFormat::Rar
+        );
+        assert_eq!(
+            detect_format(None, b"Rar!\x1A\x07\x01\x00\x02"),
+            FileFormat::Rar
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("broken.zip")), b"not a zip"),
+            FileFormat::Zip
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("broken.7z")), b"not a 7z"),
+            FileFormat::SevenZ
+        );
+        assert_eq!(
+            detect_format(Some(Path::new("broken.rar")), b"not a rar"),
+            FileFormat::Rar
+        );
+        assert!(FileFormat::Zip.is_archive());
+        assert!(FileFormat::SevenZ.is_archive());
+        assert!(FileFormat::Rar.is_archive());
+        assert!(!FileFormat::Docx.is_archive());
+        assert!(FileFormat::Zip.matches_type("archive"));
+        assert!(FileFormat::SevenZ.matches_type("7z"));
+        assert!(FileFormat::SevenZ.matches_type("sevenz"));
+        assert!(FileFormat::Rar.matches_type("rar"));
     }
 }

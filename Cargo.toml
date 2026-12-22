@@ -24,6 +24,9 @@ encoding_rs = "0.8"
 office_oxide = "0.1.17"
 pdf_oxide = { version = "0.3.78", default-features = false, features = ["legacy-crypto"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "compress", "deflate", "ppmd", "util"] }
+unarc-rs = { version = "0.8.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+rars = "0.12.3"

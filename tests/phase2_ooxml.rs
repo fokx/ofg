@@ -446,7 +446,11 @@ fn distinguishes_ooxml_from_generic_zip_and_detects_extensionless_large_ooxml() 
     // Extensionless DOCX > 8 KiB so header-only sniffing isn't enough and seek+redetect runs.
     fs::write(dir.path().join("no_extension_doc"), build_sample_docx(true)).unwrap();
 
-    let out = run_ofg(&["-i", "--color", "never", "budget forecast", "."], &dir);
+    // With --no-archives: generic zip is not descended; large extensionless DOCX still matches.
+    let out = run_ofg(
+        &["--no-archives", "-i", "--color", "never", "budget forecast", "."],
+        &dir,
+    );
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -458,7 +462,28 @@ fn distinguishes_ooxml_from_generic_zip_and_detects_extensionless_large_ooxml() 
     );
     assert!(
         !stdout.contains("archive.zip"),
-        "generic zip should not be treated as OOXML: {stdout}"
+        "generic zip should not be searched with --no-archives: {stdout}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+
+    // With default settings (archive descent enabled): archive.zip is descended as a ZIP,
+    // while large extensionless DOCX is still extracted as DOCX (not as a raw ZIP).
+    let out = run_ofg(&["-i", "--color", "never", "budget forecast", "."], &dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        stdout.contains("archive.zip::word/notes.txt"),
+        "generic zip should be descended as zip archive, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("[Paragraph 2] The total budget forecast for FY26 is $1.2M."),
+        "got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("no_extension_doc::"),
+        "extensionless DOCX must not be descended as raw zip: {stdout}"
     );
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }

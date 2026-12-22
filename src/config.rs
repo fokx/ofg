@@ -38,6 +38,12 @@ pub struct SearchConfig {
     pub no_ignore: bool,
     pub max_depth: Option<usize>,
     pub threads: usize,
+
+    // Archives
+    pub no_archives: bool,
+    pub max_archive_depth: usize,
+    pub max_entry_size: u64,
+    pub max_archive_size: u64,
 }
 
 impl SearchConfig {
@@ -123,6 +129,10 @@ impl SearchConfig {
             no_ignore: cli.no_ignore,
             max_depth: cli.max_depth,
             threads: cli.threads.unwrap_or(0),
+            no_archives: cli.no_archives,
+            max_archive_depth: cli.max_archive_depth,
+            max_entry_size: cli.max_entry_size,
+            max_archive_size: cli.max_archive_size,
         })
     }
 }

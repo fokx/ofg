@@ -40,6 +40,8 @@ pub fn extract(format: FileFormat, bytes: &[u8]) -> Result<Vec<ExtractedUnit>, S
         FileFormat::Xls => ole2::extract_xls(bytes),
         FileFormat::Ppt => ole2::extract_ppt(bytes),
         FileFormat::Pdf => pdf::extract_pdf(bytes),
-        FileFormat::Binary => Ok(Vec::new()),
+        FileFormat::Zip | FileFormat::SevenZ | FileFormat::Rar | FileFormat::Binary => {
+            Ok(Vec::new())
+        }
     }
 }
