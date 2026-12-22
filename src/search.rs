@@ -12,6 +12,7 @@ use ignore::overrides::OverrideBuilder;
 use ignore::{WalkBuilder, WalkState};
 
 use crate::archive::{self, ArchiveBudget, ArchiveLimits};
+use crate::cache::ExtractionCache;
 use crate::config::SearchConfig;
 use crate::detect::{detect_format, is_archive_type, FileFormat};
 use crate::error::{CliError, FileWarning};
@@ -233,7 +234,14 @@ pub fn search_stdin(
         stats.files_matched.fetch_add(1, Ordering::Relaxed);
         stats.total_matches.fetch_add(count, Ordering::Relaxed);
         let mut buf = output.new_buffer();
-        output.write_file_matches(&mut buf, None, &matches, count, config);
+        output.write_file_matches(
+            &mut buf,
+            None,
+            FileFormat::PlainText,
+            &matches,
+            count,
+            config,
+        );
         output.flush_buffer(&buf);
     }
 
@@ -244,6 +252,7 @@ pub fn search_paths(
     config: &SearchConfig,
     matcher: &RegexMatcher,
     output: &OutputWriter,
+    cache: Option<&ExtractionCache>,
     stats: &SearchStats,
 ) -> Result<(), CliError> {
     let mut builder = WalkBuilder::new(&config.paths[0]);
@@ -287,12 +296,14 @@ pub fn search_paths(
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
-                    if config.verbose {
-                        output.print_warning(&FileWarning {
+                    output.emit_warning(
+                        &FileWarning {
                             path: "<walk>".to_owned(),
                             message: err.to_string(),
-                        });
-                    }
+                        },
+                        config.verbose,
+                        config.quiet,
+                    );
                     return WalkState::Continue;
                 }
             };
@@ -316,17 +327,22 @@ pub fn search_paths(
                     matcher,
                     &mut searcher,
                     output,
+                    cache,
                     &mut buf,
                     stats,
                     found_match,
                 )
             }));
 
-            if res.is_err() && config.verbose {
-                output.print_warning(&FileWarning {
-                    path: path_display,
-                    message: "internal parser panic (skipped)".to_owned(),
-                });
+            if res.is_err() {
+                output.emit_warning(
+                    &FileWarning {
+                        path: path_display,
+                        message: "internal parser panic (skipped)".to_owned(),
+                    },
+                    config.verbose,
+                    config.quiet,
+                );
             }
 
             if config.quiet && found_match.load(Ordering::Relaxed) {
@@ -348,6 +364,7 @@ fn process_file(
     matcher: &RegexMatcher,
     searcher: &mut Searcher,
     output: &OutputWriter,
+    cache: Option<&ExtractionCache>,
     buf: &mut termcolor::Buffer,
     stats: &SearchStats,
     found_match: &AtomicBool,
@@ -355,12 +372,14 @@ fn process_file(
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(err) => {
-            if config.verbose {
-                output.print_warning(&FileWarning {
+            output.emit_warning(
+                &FileWarning {
                     path: path_display.to_owned(),
                     message: err.to_string(),
-                });
-            }
+                },
+                config.verbose,
+                config.quiet,
+            );
             return;
         }
     };
@@ -369,12 +388,14 @@ fn process_file(
     let n = match file.read(&mut header) {
         Ok(n) => n,
         Err(err) => {
-            if config.verbose {
-                output.print_warning(&FileWarning {
+            output.emit_warning(
+                &FileWarning {
                     path: path_display.to_owned(),
                     message: err.to_string(),
-                });
-            }
+                },
+                config.verbose,
+                config.quiet,
+            );
             return;
         }
     };
@@ -387,12 +408,14 @@ fn process_file(
                 format = ooxml_fmt;
             }
             if let Err(err) = file.seek(SeekFrom::Start(n as u64)) {
-                if config.verbose {
-                    output.print_warning(&FileWarning {
+                output.emit_warning(
+                    &FileWarning {
                         path: path_display.to_owned(),
                         message: err.to_string(),
-                    });
-                }
+                    },
+                    config.verbose,
+                    config.quiet,
+                );
                 return;
             }
         } else if format == FileFormat::Binary && crate::detect::is_ole2_magic(&header) {
@@ -400,12 +423,14 @@ fn process_file(
                 format = ole2_fmt;
             }
             if let Err(err) = file.seek(SeekFrom::Start(n as u64)) {
-                if config.verbose {
-                    output.print_warning(&FileWarning {
+                output.emit_warning(
+                    &FileWarning {
                         path: path_display.to_owned(),
                         message: err.to_string(),
-                    });
-                }
+                    },
+                    config.verbose,
+                    config.quiet,
+                );
                 return;
             }
         }
@@ -419,12 +444,14 @@ fn process_file(
             return;
         }
         if let Err(err) = file.seek(SeekFrom::Start(0)) {
-            if config.verbose {
-                output.print_warning(&FileWarning {
+            output.emit_warning(
+                &FileWarning {
                     path: path_display.to_owned(),
                     message: err.to_string(),
-                });
-            }
+                },
+                config.verbose,
+                config.quiet,
+            );
             return;
         }
         let limits = ArchiveLimits {
@@ -446,6 +473,7 @@ fn process_file(
             matcher,
             searcher,
             output,
+            cache,
             buf,
             stats,
             found_match,
@@ -460,12 +488,14 @@ fn process_file(
     // Read remaining bytes of the file.
     if n == HEADER_BYTES {
         if let Err(err) = file.read_to_end(&mut header) {
-            if config.verbose {
-                output.print_warning(&FileWarning {
+            output.emit_warning(
+                &FileWarning {
                     path: path_display.to_owned(),
                     message: err.to_string(),
-                });
-            }
+                },
+                config.verbose,
+                config.quiet,
+            );
             return;
         }
     }
@@ -478,6 +508,7 @@ fn process_file(
         matcher,
         searcher,
         output,
+        cache,
         buf,
         stats,
         found_match,
@@ -497,27 +528,28 @@ fn process_archive_reader<R: Read + Seek>(
     matcher: &RegexMatcher,
     searcher: &mut Searcher,
     output: &OutputWriter,
+    cache: Option<&ExtractionCache>,
     buf: &mut termcolor::Buffer,
     stats: &SearchStats,
     found_match: &AtomicBool,
 ) {
     if depth > limits.max_depth {
-        if config.verbose {
-            output.print_warning(&FileWarning {
+        output.emit_warning(
+            &FileWarning {
                 path: archive_vpath.to_owned(),
                 message: format!(
                     "archive nesting depth exceeded limit ({})",
                     limits.max_depth
                 ),
-            });
-        }
+            },
+            config.verbose,
+            config.quiet,
+        );
         return;
     }
 
     let mut on_warning = |warning: FileWarning| {
-        if config.verbose {
-            output.print_warning(&warning);
-        }
+        output.emit_warning(&warning, config.verbose, config.quiet);
     };
 
     let should_stop = || config.quiet && found_match.load(Ordering::Relaxed);
@@ -549,6 +581,7 @@ fn process_archive_reader<R: Read + Seek>(
                 matcher,
                 searcher,
                 output,
+                cache,
                 buf,
                 stats,
                 found_match,
@@ -578,16 +611,21 @@ fn process_archive_reader<R: Read + Seek>(
                 matcher,
                 searcher,
                 output,
+                cache,
                 buf,
                 stats,
                 found_match,
             )
         }));
-        if res.is_err() && config.verbose {
-            output.print_warning(&FileWarning {
-                path: entry_vpath.to_owned(),
-                message: "internal parser panic (skipped)".to_owned(),
-            });
+        if res.is_err() {
+            output.emit_warning(
+                &FileWarning {
+                    path: entry_vpath.to_owned(),
+                    message: "internal parser panic (skipped)".to_owned(),
+                },
+                config.verbose,
+                config.quiet,
+            );
         }
     };
 
@@ -604,11 +642,15 @@ fn process_archive_reader<R: Read + Seek>(
         );
     }));
 
-    if res.is_err() && config.verbose {
-        output.print_warning(&FileWarning {
-            path: archive_vpath.to_owned(),
-            message: "internal archive parser panic (skipped)".to_owned(),
-        });
+    if res.is_err() {
+        output.emit_warning(
+            &FileWarning {
+                path: archive_vpath.to_owned(),
+                message: "internal archive parser panic (skipped)".to_owned(),
+            },
+            config.verbose,
+            config.quiet,
+        );
     }
 }
 
@@ -621,22 +663,48 @@ fn search_document_bytes(
     matcher: &RegexMatcher,
     searcher: &mut Searcher,
     output: &OutputWriter,
+    cache: Option<&ExtractionCache>,
     buf: &mut termcolor::Buffer,
     stats: &SearchStats,
     found_match: &AtomicBool,
 ) {
     stats.files_scanned.fetch_add(1, Ordering::Relaxed);
 
-    let units = match extractor::extract(format, bytes) {
-        Ok(u) => u,
-        Err(msg) => {
-            if config.verbose {
-                output.print_warning(&FileWarning {
-                    path: path_display.to_owned(),
-                    message: msg,
-                });
+    let units = if let Some(c) = cache.filter(|_| ExtractionCache::is_cacheable(format)) {
+        if let Some(cached) = c.get(format, bytes) {
+            cached
+        } else {
+            let extracted = match extractor::extract(format, bytes) {
+                Ok(u) => u,
+                Err(msg) => {
+                    output.emit_warning(
+                        &FileWarning {
+                            path: path_display.to_owned(),
+                            message: msg,
+                        },
+                        config.verbose,
+                        config.quiet,
+                    );
+                    return;
+                }
+            };
+            c.put(format, bytes, &extracted);
+            extracted
+        }
+    } else {
+        match extractor::extract(format, bytes) {
+            Ok(u) => u,
+            Err(msg) => {
+                output.emit_warning(
+                    &FileWarning {
+                        path: path_display.to_owned(),
+                        message: msg,
+                    },
+                    config.verbose,
+                    config.quiet,
+                );
+                return;
             }
-            return;
         }
     };
 
@@ -654,7 +722,7 @@ fn search_document_bytes(
     }
 
     buf.clear();
-    output.write_file_matches(buf, Some(path_display), &matches, count, config);
+    output.write_file_matches(buf, Some(path_display), format, &matches, count, config);
     output.flush_buffer(buf);
 }
 

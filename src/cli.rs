@@ -81,6 +81,10 @@ pub struct Cli {
     #[arg(long = "color", value_enum, default_value_t = ColorChoice::Auto)]
     pub color: ColorChoice,
 
+    /// Emit matches, warnings, and summary as newline-delimited JSON (NDJSON)
+    #[arg(long = "json")]
+    pub json: bool,
+
     /// Print search statistics to stderr
     #[arg(long = "stats")]
     pub stats: bool,
@@ -136,6 +140,18 @@ pub struct Cli {
     pub max_archive_size: u64,
 
     // --- Utility ---
+    /// Enable extraction cache (default when cache directory is writable)
+    #[arg(long = "cache", overrides_with = "no_cache")]
+    pub cache: bool,
+
+    /// Disable extraction cache
+    #[arg(long = "no-cache", overrides_with = "cache")]
+    pub no_cache: bool,
+
+    /// Generate shell completions for SHELL and exit 0
+    #[arg(long = "completions", value_name = "SHELL")]
+    pub completions: Option<clap_complete::Shell>,
+
     /// Print supported formats and type aliases, then exit 0
     #[arg(long = "list-formats")]
     pub list_formats: bool,
@@ -263,5 +279,21 @@ mod tests {
         assert_eq!(cli.max_archive_size, 1024 * 1024);
 
         assert!(Cli::try_parse_from(["ofg", "--max-entry-size", "bogus", "needle"]).is_err());
+    }
+
+    #[test]
+    fn parse_phase6_flags() {
+        let cli = Cli::try_parse_from(["ofg", "--json", "--cache", "needle"]).unwrap();
+        assert!(cli.json);
+        assert!(cli.cache);
+        assert!(!cli.no_cache);
+
+        let cli = Cli::try_parse_from(["ofg", "--cache", "--no-cache", "needle"]).unwrap();
+        assert!(!cli.cache);
+        assert!(cli.no_cache);
+
+        let cli = Cli::try_parse_from(["ofg", "--completions", "bash"]).unwrap();
+        assert_eq!(cli.completions, Some(clap_complete::Shell::Bash));
+        assert!(cli.pattern.is_none());
     }
 }

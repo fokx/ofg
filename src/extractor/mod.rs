@@ -5,9 +5,10 @@ pub mod pdf;
 pub mod text;
 
 use crate::detect::FileFormat;
+use serde::{Deserialize, Serialize};
 
 /// Logical location inside an extracted document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Location {
     Line,
     Page(u32),
@@ -17,7 +18,7 @@ pub enum Location {
 }
 
 /// A logical unit of UTF-8 text extracted from a document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedUnit {
     pub location: Location,
     pub text: String,

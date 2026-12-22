@@ -26,9 +26,11 @@ pub struct SearchConfig {
     pub before_context: usize,
     pub after_context: usize,
     pub color: termcolor::ColorChoice,
+    pub json: bool,
     pub stats: bool,
     pub quiet: bool,
     pub verbose: bool,
+    pub use_cache: bool,
 
     // Traversal / filtering
     pub globs: Vec<String>,
@@ -77,14 +79,18 @@ impl SearchConfig {
             stdout_is_tty
         };
 
-        let color = match cli.color {
-            CliColorChoice::Always => termcolor::ColorChoice::Always,
-            CliColorChoice::Never => termcolor::ColorChoice::Never,
-            CliColorChoice::Auto => {
-                if stdout_is_tty {
-                    termcolor::ColorChoice::Auto
-                } else {
-                    termcolor::ColorChoice::Never
+        let color = if cli.json {
+            termcolor::ColorChoice::Never
+        } else {
+            match cli.color {
+                CliColorChoice::Always => termcolor::ColorChoice::Always,
+                CliColorChoice::Never => termcolor::ColorChoice::Never,
+                CliColorChoice::Auto => {
+                    if stdout_is_tty {
+                        termcolor::ColorChoice::Auto
+                    } else {
+                        termcolor::ColorChoice::Never
+                    }
                 }
             }
         };
@@ -119,9 +125,11 @@ impl SearchConfig {
             before_context,
             after_context,
             color,
+            json: cli.json,
             stats: cli.stats,
             quiet: cli.quiet,
             verbose: cli.verbose,
+            use_cache: !cli.no_cache,
             globs: cli.glob,
             types,
             types_not,
