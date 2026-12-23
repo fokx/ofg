@@ -3,6 +3,11 @@ name = "ofg"
 version = "0.1.0"
 edition = "2021"
 description = "Fast, self-contained Office and document grep CLI"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["grep", "search", "office", "pdf", "cli"]
+categories = ["command-line-utilities", "text-processing"]
+exclude = ["docs/"]
 
 [lib]
 name = "ofg"
